@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Finding an outbreak from private data: ARR-CPD vs BM-CPD</title>
+<style>
+  :root { color-scheme: light; --font: Georgia, serif; --size: 16px; --ink: #000; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: var(--size)/1.4 var(--font); color: var(--ink); background: transparent; }
+  #app { max-width: 1440px; margin: 0 auto; padding: 14px 0 12px; }
+  #wrap { position: relative; }
+  canvas { display: block; width: 100%; touch-action: pan-y; }
+  #eps { position: absolute; margin: 0; height: 20px; accent-color: #1765d8; cursor: pointer; }
+  p { margin: 20px 4px 0; text-align: center; text-wrap: balance; }
+  #cap { min-height: 1.4em; }
+  @media (max-width: 480px) { #cap { min-height: 2.8em; } }
+  #note { margin-top: 6px; }
+  #bar { display: flex; gap: 8px; justify-content: center; margin-top: 18px; }
+  button { font: var(--size) var(--font); color: var(--ink); background: #f6f6f6; border: 1px solid #ddd; border-radius: 4px; padding: 6px 14px; cursor: pointer; }
+  button:hover { border-color: #1765d8; }
+  button:focus-visible, #eps:focus-visible { outline: 2px solid #1765d8; outline-offset: 2px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="wrap">
+    <canvas id="stage" role="img" aria-label="Reports from 100 simulated patients are randomized for privacy. Two methods, ARR-CPD and BM-CPD, use them to estimate when an outbreak started. A chart shows how often each one misses: BM-CPD does better with strong privacy, ARR-CPD with weak privacy."></canvas>
+    <input id="eps" type="range" min="-1" max="1" step="0.01" aria-label="Privacy parameter epsilon">
+  </div>
+  <p id="cap" aria-live="polite"></p>
+  <p id="note">Simulated data. Faded dots were changed by the noise.</p>
+  <div id="bar"><button id="play">Replay</button><button id="fresh">New example</button></div>
+</div>
+<script>
+/* ---------- the model: Section 5 of the paper ---------- */
+const N = 100, ALPHA = 5;                               // patients, tolerance
+
+/* Severity of a patient, from 1 to 4, before (P0) and after (P1) the outbreak: Figure 17 (left). */
+const P0 = [.55, .25, .15, .05], P1 = [.05, .15, .25, .55], R = 4, M = 3;
+
+function chernoff(Q0, Q1) {                             // -min over l of log sum Q0^l Q1^(1-l)
+  const f = l => { let s = 0; for (let y = 0; y < Q0.length; y++) s += Q0[y] ** l * Q1[y] ** (1 - l); return s; };
+  let a = 0, b = 1;
+  for (let i = 0; i < 40; i++) { const c = a + (b - a) / 3, d = b - (b - a) / 3; if (f(c) < f(d)) b = d; else a = c; }
+  return -Math.log(f((a + b) / 2));
+}
+/* Both channels at privacy level eps: how often they are truthful, and the log-likelihood ratios. */
+function channels(eps) {
+  const e = Math.exp(eps), keepA = e / (e + R - 1), keepB = e / (e + 1);
+  const Q = P => P.map(p => (1 + (e - 1) * p) / (e + R - 1));
+  const A0 = Q(P0), A1 = Q(P1);
+  let best = null;                                      // the Chernoff-optimal question "x >= t?"
+  for (let t = 1; t <= M; t++) {
+    const bit = P => { const h = P.slice(t).reduce((a, b) => a + b), q = h * keepB + (1 - h) * (1 - keepB); return [1 - q, q]; };
+    const B0 = bit(P0), B1 = bit(P1), I = chernoff(B0, B1);
+    if (!best || I > best.I) best = { t, I, B0, B1 };
+  }
+  return { eps, keepA, keepB, t: best.t, IA: chernoff(A0, A1), IB: best.I,
+    llrA: A0.map((q, y) => Math.log(A1[y] / q)), llrB: best.B0.map((q, y) => Math.log(best.B1[y] / q)) };
+}
+const arr = (x, c, u, v) => { if (u < c.keepA) return x; const y = Math.floor(v * (R - 1)); return y >= x ? y + 1 : y; };
+const bm = (x, c, u) => { const b = x >= c.t ? 1 : 0; return u < c.keepB ? b : 1 - b; };
+/* The change-point estimate: the smallest k in {2, ..., n} with the largest score sum_{i >= k} llr(y_i). */
+function estimate(y, llr) {
+  const n = y.length, score = new Array(n + 1); let s = 0, k = n, top = -Infinity;
+  for (let i = n; i >= 1; i--) { s += llr[y[i - 1]]; score[i] = s; if (i >= 2 && s >= top - 1e-9) { top = Math.max(top, s); k = i; } }
+  return { k, score };
+}
+const random = seed => () => { seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+  t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+const draw1 = (P, u) => { let x = 0; while (x < M && (u -= P[x]) > 0) x++; return x; };
+
+/* Share of runs in which each method misses the outbreak by more than ALPHA patients:
+   200,000 simulated runs per privacy level, eps = 10^(-1 + j/16). */
+const MISS = {
+  A: [0.9084,0.9048,0.9011,0.8967,0.891,0.8843,0.8764,0.8664,0.8542,0.8399,0.8212,0.7986,0.7701,0.736,0.6929,0.6396,0.5765,0.5054,0.4266,0.3448,0.2663,0.1967,0.1396,0.0978,0.068,0.049,0.0379,0.0315,0.028,0.0264,0.0256,0.0251,0.025],
+  B: [0.8966,0.891,0.8847,0.8773,0.8684,0.857,0.8431,0.8263,0.8062,0.7817,0.7528,0.718,0.6767,0.6301,0.5754,0.5153,0.4513,0.3865,0.3248,0.2673,0.2168,0.1727,0.138,0.1131,0.0947,0.0823,0.074,0.0693,0.0665,0.0651,0.0645,0.0643,0.0642] };
+
+/* ---------- things you may want to change ---------- */
+const ARR = "#1765d8", BM = "#e3131f";                   // the two methods
+const RAW = "#444", LINE = "#bbb", TICK = "#6b6b6b", PANEL = "#f6f6f6", EDGE = "#ddd";
+const EPS_START = 1, STREAM = 6;                         // starting epsilon; seconds the patients take to arrive
+let FONT = "Georgia, serif", F = 16, INK = "#000";       // replaced by the page's own font, size and colour
+
+/* ---------- state ---------- */
+const $ = id => document.getElementById(id), root = document.documentElement;
+const cv = $("stage"), g = cv.getContext("2d"), slider = $("eps"), cap = $("cap");
+let W = 900, wide = true, DPR = 1, eps = EPS_START, clock = 0, blink = 0, visible = true, seed = 12422;
+let shown = "", S, C, posA = null, posB = null;                      // patients, channel at eps, where the two faces stand
+
+function newPatients() {                                 // the random draws stay fixed while eps changes
+  const r = random(seed), k = 30 + Math.floor(r() * 41);
+  S = { k, x: [], uA: [], vA: [], uB: [] };
+  for (let i = 1; i <= N; i++) { S.x.push(draw1(i < k ? P0 : P1, r())); S.uA.push(r()); S.vA.push(r()); S.uB.push(r()); }
+  posA = posB = null;
+}
+function privatize() {
+  C = channels(eps);
+  S.a = S.x.map((x, i) => arr(x, C, S.uA[i], S.vA[i])); S.b = S.x.map((x, i) => bm(x, C, S.uB[i]));
+  S.kA = estimate(S.a, C.llrA).k; S.kB = estimate(S.b, C.llrB).k;
+}
+const miss = (T, e) => { const j = Math.min(31.999, Math.max(0, (Math.log10(e) + 1) * 16)), i = Math.floor(j);
+  return Math.exp(Math.log(T[i]) + (j - i) * Math.log(T[i + 1] / T[i])); };
+
+/* ---------- drawing ---------- */
+const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x)), mix = (a, b, t) => a + (b - a) * t;
+const pct = p => p >= .1 ? Math.round(p * 100) + "%" : (p * 100).toFixed(1) + "%";
+const CROSS = (() => { let e = .1; while (miss(MISS.A, e) >= miss(MISS.B, e)) e *= 1.002; return e; })();   // where they trade places
+const fmtE = e => e < 3 ? e.toFixed(2) : e.toFixed(1);
+function text(s, x, y, o = {}) {
+  g.font = `${o.i ? "italic " : ""}${o.b ? "bold " : ""}${F}px ${FONT}`; g.textAlign = o.align || "left"; g.fillStyle = o.fill || INK;
+  if (o.halo) { g.lineWidth = 5; g.strokeStyle = "#fff"; g.lineJoin = "round"; g.strokeText(s, x, y); }
+  g.fillText(s, x, y); return g.measureText(s).width;
+}
+function line(pts, color, w = 1, dash = []) {
+  g.beginPath(); pts.forEach(([x, y], i) => i ? g.lineTo(x, y) : g.moveTo(x, y));
+  g.strokeStyle = color; g.lineWidth = w; g.setLineDash(dash); g.stroke(); g.setLineDash([]);
+}
+function arrow(x, y0, y1) {                              // points from y0 to y1
+  line([[x, y0], [x, y1]], INK, 1.2); const d = Math.sign(y1 - y0) * 6;
+  line([[x - 4, y1 - d], [x, y1], [x + 4, y1 - d]], INK, 1.2);
+}
+function upright(s, x, y) { g.save(); g.translate(x, y); g.rotate(-Math.PI / 2); text(s, 0, 0, { align: "center" }); g.restore(); }
+function fit(options, width) { g.font = `${F}px ${FONT}`; return options.find(s => g.measureText(s).width <= width) || options[options.length - 1]; }
+const dot = (x, y, r, color, a = 1) => { g.globalAlpha = a; g.beginPath(); g.arc(x, y, r, 0, 7); g.fillStyle = color; g.fill(); g.globalAlpha = 1; };
+function buddy(cx, bottom, color, happy, id) {
+  const w = 28, h = 23, y = bottom - h, ey = y + 9.5;
+  g.beginPath(); g.roundRect(cx - w / 2, y, w, h, 6); g.fillStyle = color; g.fill();
+  g.strokeStyle = "#fff"; g.lineWidth = 1.6; g.lineCap = "round";
+  for (const k of [-1, 1]) {
+    if (happy && ((blink * 1000 + id * 977) % 3600) < 130) { g.beginPath(); g.moveTo(cx + k * 5.5 - 2, ey); g.lineTo(cx + k * 5.5 + 2, ey); g.stroke(); }
+    else dot(cx + k * 5.5, ey, happy ? 2 : 2.6, "#fff");
+  }
+  g.beginPath();
+  if (happy) { g.arc(cx, ey + 3, 3.6, .12 * Math.PI, .88 * Math.PI); g.stroke(); }
+  else { g.arc(cx, ey + 6.5, 1.9, 0, 7); g.fillStyle = "#fff"; g.fill(); }
+  g.lineCap = "butt";
+}
+
+/* where things go: each row of bars stands on its base line, the two guesses hang below theirs */
+const Y = { cp: 84, raw: 162, box: 230, boxH: 76, a: 446, b: 598, end: 664 };
+const X0 = 8, brief = () => leftW() < 440, leftW = () => wide ? Math.max(450, Math.round(W * .47)) : W, GUTTER = () => F * (brief() ? 6.2 : 6.9);
+const pitch = () => (leftW() - 2 * X0 - GUTTER()) / N, X = i => X0 + GUTTER() + pitch() * (i - .5);
+const yRaw = v => Y.raw - 8 - v * 16, yA = v => Y.a - 6 - v * 15, yB = v => Y.b - 6 - v * 20, radius = () => leftW() > 420 ? 2.3 : 1.4;
+const GAP = () => clamp(W * .27 - 150, 80, 240);         // space between the two figures
+const chart = () => { const t = wide ? leftW() + Math.round(GAP()) : X0, x = t + F * 4.6, h = wide ? Math.round(clamp((W - x) * .9, 310, 380)) : 220;
+  return { t, x, y: wide ? Math.round((Y.cp + Y.end - 20 - h - 26) / 2) : Y.end + 134, w: W - x - 12, h }; };       // centred on the left figure
+const FALL = 1, depart = i => (STREAM - FALL - .25) * (i - 1) / (N - 1);
+
+function draw() {
+  g.setTransform(DPR, 0, 0, DPR, 0, 0); g.clearRect(0, 0, W, cv.height / DPR);
+  const L = leftW(), small = brief(), kx = X(S.k) - pitch() / 2, r = radius();
+
+  /* one example */
+  text("When did the outbreak start?", X0, 18, { b: 1 });
+  text("One group of 100 patients", X0, 41);
+  const row = (s, y) => text(s, X0 + GUTTER() - 12, y + F * .3, { align: "right", fill: TICK });
+  for (let i = 1; i <= N; i++) dot(X(i), yRaw(S.x[i - 1]), r, RAW);
+  line([[X0 + GUTTER(), Y.raw + 3], [L - X0, Y.raw + 3]], LINE);
+  upright("symptoms", X0 + F * .8, yRaw(1.5)); arrow(X0 + F * 1.55, yRaw(0) + 6, yRaw(3) - 8);
+  row("severe", yRaw(3)); row("mild", yRaw(0));
+  text(small ? "order of arrival" : "patients (in order of arrival)", X0 + GUTTER() + pitch() * N / 2, Y.raw + 23, { align: "center" });
+  text("1", X(1) - 4, Y.raw + 23, { fill: TICK }); text(String(N), L - X0, Y.raw + 23, { align: "right", fill: TICK });
+
+  /* the two kinds of private report, and the two guesses */
+  let w = text("ARR-CPD", X0, Y.a - 82, { b: 1, fill: ARR }) + 6;
+  text(small ? "noisy level, 1 to 4" : "reports a noisy level, 1 to 4", X0 + w, Y.a - 82);
+  w = text("BM-CPD", X0, Y.b - 58, { b: 1, fill: BM }) + 6;
+  text(small ? "noisy yes/no: “severe?”" : "reports a noisy yes/no: “severe?”", X0 + w, Y.b - 58);
+  row("4", yA(3)); row("1", yA(0)); row("yes", yB(1)); row("no", yB(0));
+  for (let i = 1; i <= N; i++) if (clock >= depart(i) + FALL) {
+    dot(X(i), yA(S.a[i - 1]), r, ARR, S.a[i - 1] === S.x[i - 1] ? 1 : .25);
+    dot(X(i), yB(S.b[i - 1]), r, BM, S.b[i - 1] === (S.x[i - 1] >= C.t ? 1 : 0) ? 1 : .25);
+  }
+  for (const [a, b] of [[Y.cp + 7, Y.raw + 3], [Y.a - 62, Y.a + 46], [Y.b - 38, Y.b + 46]]) line([[kx, a], [kx, b]], INK, 1.3, [4, 4]);
+  text("true change point (CP)", small ? Math.min(kx, L - X0 - F * 5) : kx, Y.cp, { align: "center" });
+  for (const y of [Y.a, Y.b]) text("reported CP", X0 + GUTTER() - 12, y + 38, { align: "right" });
+  if (clock >= STREAM) for (const [k, pos, y, color, id] of [[S.kA, posA, Y.a, ARR, 1], [S.kB, posB, Y.b, BM, 2]]) {
+    const off = Math.abs(k - S.k), x = X(pos === null ? k : pos) - pitch() / 2, right = x < L - 160;
+    g.beginPath(); g.moveTo(x, y + 6); g.lineTo(x - 7, y + 22); g.lineTo(x + 7, y + 22); g.fillStyle = color; g.fill();
+    buddy(x, y + 44, color, off <= ALPHA, id);
+    text(off ? `${off} ${small ? "" : off > 1 ? "patients " : "patient "}${k < S.k ? "early" : "late"}` : (small ? "exact" : "exactly right"), x + (right ? 20 : -20), y + 38, { align: right ? "left" : "right", halo: 1, fill: color });
+  }
+
+  /* patients falling through the channel */
+  if (clock < STREAM) for (let i = 1; i <= N; i++) {
+    const q = (clock - depart(i)) / FALL, mid = Y.box + Y.boxH / 2; if (q <= 0 || q >= 1) continue;
+    if (q < .4) dot(X(i), mix(yRaw(S.x[i - 1]), mid, q / .4), r + .6, RAW);
+    else { const e = (q - .4) / .6; dot(X(i) - 1.5, mix(mid, yA(S.a[i - 1]), e), r + .6, ARR); dot(X(i) + 1.5, mix(mid, yB(S.b[i - 1]), e), r + .6, BM); }
+  }
+  g.beginPath(); g.roundRect(X0, Y.box, L - 2 * X0, Y.boxH, 6); g.fillStyle = PANEL; g.fill(); g.strokeStyle = EDGE; g.lineWidth = 1; g.stroke();
+  text(small ? "strong" : "more private", X0 + 16, Y.box + 28);
+  text(small ? "weak" : "less private", L - X0 - 16, Y.box + 28, { align: "right" });
+  text(small ? `privacy, ε = ${fmtE(eps)}` : `privacy noise, ε = ${fmtE(eps)}`, L / 2, Y.box + 28, { align: "center", b: 1 });
+
+  /* how often each one misses */
+  const c = chart(), cx = e => c.x + c.w * (Math.log10(e) + 1) / 2, cy = p => c.y + c.h * Math.log10(p) / Math.log10(.02);
+  const room = W - c.t - 4;
+  text("How often do they miss it?", c.t, wide ? 18 : c.y - 91, { b: 1 });
+  text(fit(["Off by more than 5 patients, across 200,000 groups", "Off by over 5, across 200,000 groups", "Off by more than 5 patients"], room), c.t, wide ? 41 : c.y - 68);
+  g.globalAlpha = .07; g.fillStyle = BM; g.fillRect(c.x, c.y, cx(CROSS) - c.x, c.h);
+  g.fillStyle = ARR; g.fillRect(cx(CROSS), c.y, c.x + c.w - cx(CROSS), c.h); g.globalAlpha = 1;
+  for (const p of [1, .3, .1, .03]) { line([[c.x, cy(p)], [c.x + c.w, cy(p)]], "#e6e6e6"); text(Math.round(p * 100) + "%", c.x - 8, cy(p) + 5, { align: "right", fill: TICK }); }
+  line([[c.x, c.y + c.h], [c.x + c.w, c.y + c.h]], LINE);
+  for (const e of [.1, 1, 10]) { line([[cx(e), c.y + c.h], [cx(e), c.y + c.h + 5]], LINE); text(String(e), cx(e), c.y + c.h + 22, { align: "center", fill: TICK }); }
+  text("privacy parameter ε", c.x + c.w / 2, c.y + c.h + 45, { align: "center" });
+  upright("error probability", c.t + F * .8, c.y + c.h / 2);
+  const curve = T => T.map((p, j) => [c.x + c.w * j / 32, cy(p)]);
+  line(curve(MISS.A), ARR, 2.6); line(curve(MISS.B), BM, 2.6);
+  const named = c.w >= 320;                              // narrow charts: names on two lines, bare percentages
+  for (const [name, color, a, b] of [["BM-CPD", BM, c.x, cx(CROSS)], ["ARR-CPD", ARR, cx(CROSS), c.x + c.w]]) {
+    g.font = `bold ${F}px ${FONT}`; const rows = named ? [name + " better"] : [name, "better"], half = g.measureText(rows[0]).width / 2;
+    rows.forEach((t, i) => text(t, Math.min((a + b) / 2, c.x + c.w - half), c.y - 12 - (rows.length - 1 - i) * (F + 2), { b: 1, fill: color, align: "center" }));
+  }
+  const x = cx(eps), a = miss(MISS.A, eps), b = miss(MISS.B, eps), left = x > c.x + c.w - (named ? 142 : 60);
+  line([[x, c.y], [x, c.y + c.h]], "#888", 1, [4, 4]);
+  const push = Math.max(0, F + 2 - Math.abs(cy(a) - cy(b))) / 2, s = cy(a) <= cy(b) ? -1 : 1, o = { b: 1, align: left ? "right" : "left", halo: 1 };
+  const down = Math.max(0, c.y + F + 2 - (Math.min(cy(a) + s * push, cy(b) - s * push) + 5));   // stay inside the chart
+  text((named ? "ARR-CPD " : "") + pct(a), x + (left ? -11 : 11), cy(a) + s * push + 5 + down, { ...o, fill: ARR }); text((named ? "BM-CPD " : "") + pct(b), x + (left ? -11 : 11), cy(b) - s * push + 5 + down, { ...o, fill: BM });
+  dot(x, cy(a), 5, ARR); dot(x, cy(b), 5, BM);
+}
+function caption() {
+  const a = miss(MISS.A, eps), b = miss(MISS.B, eps), r = Math.max(a, b) / Math.min(a, b);
+  const s = b > .75 ? "<b>Both often miss.</b> The noise hides almost everything."
+    : r < 1.15 ? "<b>About equal.</b> This is where the two trade places."
+    : b < a ? "<b>BM-CPD does better.</b> A simple yes/no survives heavy noise."
+    : "<b>ARR-CPD does better.</b> With little noise, the detail helps.";
+  if (s !== shown) cap.innerHTML = shown = s;
+}
+
+/* ---------- font, size, controls ---------- */
+function matchPage() {                                   // use the font of the page this demo sits in
+  try {
+    const s = window.frameElement && parent.getComputedStyle(window.frameElement.parentElement);
+    if (s) { FONT = s.fontFamily; F = clamp(parseFloat(s.fontSize), 13, 18); INK = s.color; }
+  } catch (e) {}
+  root.style.setProperty("--font", FONT); root.style.setProperty("--ink", INK);
+}
+function resize() {
+  matchPage(); W = Math.max(240, $("app").clientWidth); wide = W >= 880; if (W < 400) F = Math.min(F, 15);
+  root.style.setProperty("--size", F + "px");
+  const h = wide ? Y.end : chart().y + chart().h + 56;
+  DPR = Math.max(1, window.devicePixelRatio || 1);
+  cv.width = Math.round(W * DPR); cv.height = Math.round(h * DPR); cv.style.height = h + "px";
+  slider.style.left = X0 + 16 + "px"; slider.style.top = Y.box + 43 + "px"; slider.style.width = leftW() - 2 * X0 - 32 + "px";
+  draw();
+  try { if (window.frameElement) window.frameElement.style.height = Math.ceil($("app").getBoundingClientRect().height) + 2 + "px"; } catch (e) {}
+}
+function setEps(e, fromSlider) {
+  eps = clamp(e, .1, 10); if (!fromSlider) slider.value = Math.log10(eps);
+  slider.setAttribute("aria-valuetext", "epsilon " + fmtE(eps));
+  privatize(); caption(); clock = Math.max(clock, STREAM); draw();
+}
+slider.oninput = () => setEps(10 ** +slider.value, true);
+$("play").onclick = () => { clock = 0; posA = posB = null; };
+$("fresh").onclick = () => { seed = Math.floor(Math.random() * 1e9); newPatients(); privatize(); clock = STREAM; draw(); };
+let dragging = false;                                    // the marker in the chart can be dragged too
+const inChart = ev => { const r = cv.getBoundingClientRect(), c = chart(), x = ev.clientX - r.left, y = ev.clientY - r.top;
+  return { hit: x > c.x - 8 && x < c.x + c.w + 8 && y > c.y - 8 && y < c.y + c.h + 8, e: 10 ** (2 * (x - c.x) / c.w - 1) }; };
+cv.onpointerdown = ev => { const p = inChart(ev); if (p.hit) { dragging = true; cv.setPointerCapture(ev.pointerId); setEps(p.e); } };
+cv.onpointermove = ev => { const p = inChart(ev); cv.style.cursor = p.hit ? "ew-resize" : ""; if (dragging) setEps(p.e); };
+cv.onpointerup = cv.onpointercancel = () => { dragging = false; };
+
+const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
+let last = 0;
+function tick(ts) {
+  const dt = Math.min(.05, (ts - last) / 1000); last = ts;
+  if (visible) {
+    clock = still ? STREAM : Math.min(clock + dt, STREAM); if (!still) blink += dt;
+    const go = (p, k) => p === null || still ? k : Math.abs(k - p) < .2 ? k : p + (k - p) * Math.min(1, dt * 9);
+    if (clock >= STREAM) { posA = go(posA, S.kA); posB = go(posB, S.kB); }
+    draw();
+  }
+  requestAnimationFrame(tick);
+}
+new IntersectionObserver(e => { visible = e[e.length - 1].isIntersecting; }).observe(cv);
+newPatients(); privatize(); slider.value = Math.log10(eps); caption(); resize();
+new ResizeObserver(resize).observe($("app"));
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>

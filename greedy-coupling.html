@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Greedy coupling, step by step</title>
+<style>
+  :root { color-scheme: light; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: Georgia, serif; color: #222; background: transparent; }
+  #app { max-width: 720px; margin: 0 auto; padding: 4px 4px 6px; display: flex; flex-direction: column; height: min(100vh, 470px); min-height: min-content; }
+  svg { display: block; width: 100%; }
+  svg text { font-family: Georgia, serif; }
+  #cap { margin: 6px 0 10px; min-height: 2.8em; line-height: 1.4; font-size: 16px; text-align: center; text-wrap: balance; }
+  #cap sub { font-size: 70%; line-height: 0; }
+  #bar { margin-top: auto; display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+  button { font: 14px Georgia, serif; color: #000; background: #f6f6f6; border: 1px solid #ddd;
+           border-radius: 4px; padding: 7px 13px; cursor: pointer; }
+  button:hover { border-color: #527bbd; }
+  button:focus-visible { outline: 2px solid #527bbd; outline-offset: 2px; }
+  button[aria-pressed="true"] { background: #cfdcf0; border-color: #527bbd; }
+  #play { min-width: 74px; }
+  .gap { width: 10px; }
+  @media (max-width: 340px) { button { padding: 7px 8px; } #play { min-width: 58px; } #bar { gap: 6px; } .gap { width: 0; } }
+</style>
+</head>
+<body>
+<div id="app">
+  <svg id="stage" role="img" aria-label="Animation of the greedy coupling algorithm: at every step the largest mass of each marginal is selected, the smallest of these is cut from all of them, and it becomes the next mass of the coupling."></svg>
+  <p id="cap"></p>
+  <div id="bar">
+    <button id="play">Pause</button>
+    <button id="step">Next step</button>
+    <span class="gap"></span>
+  </div>
+</div>
+
+<script>
+/* ---------- Things you may want to change ---------- */
+const EXAMPLES = [                       // each row is one marginal and must sum to 1
+  { name: "m = 2", P: [[.5, .3, .2], [.7, .2, .1]] },
+  { name: "m = 3", P: [[.5, .3, .2], [.4, .4, .2], [.6, .3, .1]] },
+];
+const COLORS = ["#527bbd", "#e2725b", "#ecb44a", "#5aa58c", "#9a7fc0"];   // one per marginal
+const INKS   = ["#3a629f", "#b9472f", "#936200", "#2f7560", "#70539b"];   // same hues, for text
+const FACES  = true;                     // false gives plain blocks
+const SPEED  = 1;                        // 2 is twice as fast
+/* ---------------------------------------------------- */
+
+const UNIT = 1e6, LETTERS = "abcdefghijklmnopqrstuvwxyz";
+const T_INTRO = 1.6, T_PICK = 1.5, T_MIN = 1.6, T_CUT = 1.3, T_JOIN = 1.1, T_END = 6;
+const T_STEP = T_PICK + T_MIN + T_CUT + T_JOIN;
+
+/* Algorithm 1: repeatedly cut the smallest of the largest masses. */
+function greedy(P) {
+  let R = P.map(p => p.map(x => Math.round(x * UNIT)));
+  const steps = [];
+  for (;;) {
+    const pick = R.map(r => r.indexOf(Math.max(...r)));
+    const q = Math.min(...R.map((r, i) => r[pick[i]]));
+    if (q <= 0) return steps;
+    const after = R.map((r, i) => r.map((x, j) => j === pick[i] ? x - q : x));
+    steps.push({ before: R, pick, q, after });
+    R = after;
+  }
+}
+/* Lower bound: the PMF Q* built greedily under the information-spectrum envelope. */
+function qstar(P) {
+  const M = P.map(p => p.map(x => Math.round(x * UNIT)));
+  const b = [...new Set(M.flat())].filter(x => x > 0).sort((x, y) => y - x);
+  const h = b.map(a => Math.min(...M.map(p => p.reduce((s, x) => s + (x >= a ? x : 0), 0))));
+  const Q = []; let A = 0;
+  for (let j = 0; j < b.length;) {
+    if (h[j] - A <= (b[j + 1] || 0)) { j++; continue; }
+    const a = Math.min(b[j], h[j] - A); Q.push(a); A += a;
+  }
+  return Q;
+}
+const entropy = m => m.reduce((s, x) => x > 0 ? s - x / UNIT * Math.log2(x / UNIT) : s, 0);
+const fmt = u => String(+(u / UNIT).toFixed(3));
+
+const DATA = EXAMPLES.map(e => {
+  const steps = greedy(e.P), H = entropy(steps.map(s => s.q)), L = entropy(qstar(e.P));
+  return { ...e, steps, H, L, total: T_INTRO + steps.length * T_STEP + T_END };
+});
+
+/* ---------- helpers ---------- */
+const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
+const ease = x => (x = clamp(x), x < .5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2);
+const mix = (a, b, x) => a + (b - a) * x;
+function bounce(x) {
+  x = clamp(x); const n = 7.5625, d = 2.75;
+  if (x < 1 / d) return n * x * x;
+  if (x < 2 / d) return n * (x -= 1.5 / d) * x + .75;
+  if (x < 2.5 / d) return n * (x -= 2.25 / d) * x + .9375;
+  return n * (x -= 2.625 / d) * x + .984375;
+}
+const f1 = x => x.toFixed(2);
+const rect = (x, y, w, h, r, fill, extra = "") =>
+  `<rect x="${f1(x)}" y="${f1(y)}" width="${f1(w)}" height="${f1(Math.max(h, 0))}" rx="${f1(Math.min(r, w / 2, Math.max(h, 0) / 2))}" fill="${fill}" ${extra}/>`;
+const text = (x, y, s, size = 13, fill = "#444", extra = "") =>
+  `<text x="${f1(x)}" y="${f1(y)}" font-size="${size}" fill="${fill}" text-anchor="middle" ${extra}>${s}</text>`;
+
+function face(cx, top, w, h, mood, seed) {
+  if (!FACES || h < 9) return "";
+  const s = Math.min(1.15, h / 17, w / 25), cy = top + Math.min(h * .44, 14);
+  const ink = "#2b2b38", dx = 5.6 * s;
+  const blink = mood !== "wow" && ((now * 1000 + seed * 977) % 3600) < 130;
+  let eyes = "", mouth;
+  for (const k of [-1, 1]) {
+    const ex = cx + k * dx;
+    eyes += (blink || mood === "sleep")
+      ? `<path d="M${f1(ex - 2.1 * s)} ${f1(cy)}q${f1(2.1 * s)} ${f1(1.8 * s)} ${f1(4.2 * s)} 0" stroke="${ink}" stroke-width="${f1(1.3 * s)}" fill="none" stroke-linecap="round"/>`
+      : `<circle cx="${f1(ex)}" cy="${f1(cy)}" r="${f1((mood === "wow" ? 2.6 : 2) * s)}" fill="${ink}"/><circle cx="${f1(ex + .7 * s)}" cy="${f1(cy - .7 * s)}" r="${f1(.7 * s)}" fill="#fff"/>`;
+  }
+  const my = cy + 3.4 * s;
+  if (mood === "wow") mouth = `<circle cx="${f1(cx)}" cy="${f1(my + .9 * s)}" r="${f1(1.5 * s)}" fill="${ink}"/>`;
+  else {
+    const k = mood === "happy" ? 2.9 : 1.9;
+    mouth = `<path d="M${f1(cx - k * s)} ${f1(my)}q${f1(k * s)} ${f1(k * 1.3 * s)} ${f1(2 * k * s)} 0" stroke="${ink}" stroke-width="${f1(1.3 * s)}" fill="none" stroke-linecap="round"/>`;
+  }
+  return eyes + mouth;
+}
+
+/* ---------- drawing: everything is a function of (example, time) ---------- */
+const $ = id => document.getElementById(id);
+const svg = $("stage"), cap = $("cap");
+let W = 640, ex = 0, now = 0, playing = true, stopAt = null, visible = true, lastCap = "";
+
+/* The levels of the marginals and of the coupling are the same in both animations. */
+const BASE1 = 190, BASE2 = 316, HEIGHT = 363;
+
+function draw() {
+  const D = DATA[ex], m = D.P.length, N = D.steps.length;
+  const tt = now - T_INTRO, done = tt >= N * T_STEP;
+  const k = clamp(Math.floor(tt / T_STEP), 0, N - 1), S = D.steps[k];
+  const u = done ? T_STEP : tt - k * T_STEP;                       // time inside the step
+  const pick = clamp(u / .35), line = ease((u - T_PICK) / .8);
+  const cut = u - T_PICK - T_MIN, join = cut - T_CUT, isCut = cut >= 0;
+
+  const maxP = Math.max(...D.P.flat()) * UNIT, maxC = D.steps[0].q;
+  const K = Math.min(128 / maxP, 83 / maxC);             // pixels per unit of mass
+  const base1 = BASE1, base2 = BASE2, height = HEIGHT;
+  const right = 52, pw = (W - 8 - right) / m;
+  const nMax = Math.max(...D.P.map(p => p.length));
+  const pitch = Math.min(46, (pw - 16) / nMax), bw = pitch * .8;
+  const barX = (i, j) => 8 + pw * i + (pw - pitch * D.P[i].length) / 2 + pitch * j + (pitch - bw) / 2;
+  const slot = Math.min(76, (W - 70) / N), ow = Math.min(54, slot * .8);
+  const outX = c => W / 2 - slot * N / 2 + slot * c + (slot - ow) / 2;
+
+  let back = "", bars = "", fly = "", level = "", out = "";
+  back += `<path d="M8 ${base1}H${f1(W - right)}M${f1(W / 2 - slot * N / 2 - 4)} ${f1(base2)}h${f1(slot * N + 8)}" stroke="#aaa"/>`;
+  back += `<text x="${f1(W / 2 - slot * N / 2 - 12)}" y="${f1(base2 - 4)}" font-size="16" fill="#222" text-anchor="end" font-style="italic">C<tspan font-size="11" dy="4">Z</tspan></text>`;
+
+  /* marginals */
+  for (let i = 0; i < m; i++) {
+    const c = COLORS[i % COLORS.length], ink = INKS[i % INKS.length];
+    back += text(8 + pw * (i + .5), 28, `P<tspan font-size="11" dy="4">${i + 1}</tspan>`, 16, ink, 'font-style="italic"');
+    D.P[i].forEach((_, j) => {
+      const x = barX(i, j), cx = x + bw / 2, chosen = !done && tt >= 0 && S.pick[i] === j;
+      const v = isCut || done ? S.after[i][j] : S.before[i][j];
+      back += text(cx, base1 + 17, LETTERS[j], 14, v > 0 ? ink : "#bbb", 'font-style="italic"');
+      if (v <= 0) return;
+      const h = v * K;
+      let lift = 0, op = 1, mood = "ok", fh = h;
+      if (chosen && !isCut) { lift = 7 * Math.sin(Math.PI * clamp(u / .45)); mood = line > .6 ? "wow" : "happy";
+        if (S.after[i][j] > 0) fh = mix(h, S.after[i][j] * K, line); }   // keep the face above the cut
+      else if (chosen) {                                            // the remainder drops down
+        const f = clamp((cut - .3) / .75);
+        lift = S.q * K * (1 - bounce(f)); mood = f < 1 ? "wow" : "ok";
+      } else if (!done && tt >= 0) {
+        op = 1 - .55 * (isCut ? 1 - clamp(cut / .4) : pick); mood = op < .8 ? "sleep" : "ok";
+      }
+      const y = base1 - h - lift;
+      bars += `<g opacity="${f1(op)}">` + rect(x, y, bw, h, 6, c)
+        + face(cx, y, bw, fh, mood, i * 7 + j * 3) + text(cx, y - 6, fmt(v), 13, "#333") + `</g>`;
+    });
+  }
+
+  /* the level q */
+  if (!done && tt >= 0 && u > T_PICK && cut < .55) {
+    const y = mix(base1 - maxP * K, base1 - S.q * K, line);
+    const op = clamp((u - T_PICK) / .2) * (1 - clamp((cut - .25) / .3));
+    level += `<g opacity="${f1(op)}"><path d="M8 ${f1(y)}H${f1(W - right + 4)}" stroke="#222" stroke-width="1.6" stroke-dasharray="5 4"/>`
+      + (line > .95 ? `<text x="${f1(W - right + 8)}" y="${f1(y + 4)}" font-size="13" fill="#222"><tspan font-style="italic">q</tspan>=${fmt(S.q)}</text>` : "") + `</g>`;
+  }
+
+  /* slices on their way to the coupling */
+  const n = done ? N : k + (join >= 0 ? 1 : 0), sw = ow / m;
+  if (!done && isCut && join < 0) for (let i = 0; i < m; i++) {
+    const p = (cut - .08 * i) / (T_CUT - .08 * (m - 1)), e = ease((p - .2) / .8), fall = ease(p / .85), j = S.pick[i], h = S.q * K;
+    const x = mix(barX(i, j), outX(k) + sw * i, e), y = mix(base1, base2, fall) - h, w = mix(bw, sw, e);
+    fly += rect(x, y, w, h, mix(5, 1, e), COLORS[i % COLORS.length]);
+    if (S.after[i][j] === 0 && fall < .5) fly += `<g opacity="${f1(1 - 2 * fall)}">` + face(x + w / 2, y, w, h, "wow", i) + `</g>`;
+  }
+
+  /* masses of the coupling */
+  for (let c = 0; c < n; c++) {
+    const s = D.steps[c], h = s.q * K, x = outX(c), cx = x + ow / 2;
+    const a = !done && c === k ? clamp(join / .6) : 1;
+    const sy = 1 + .16 * Math.sin(a * Math.PI * 3) * (1 - a), hop = done ? 5 * Math.max(0, Math.sin((tt - N * T_STEP) * 6 - c * .7)) * clamp(1.6 - (tt - N * T_STEP) * .6) : 0;
+    out += `<clipPath id="k${c}"><rect x="${f1(x)}" y="${f1(base2 - h)}" width="${f1(ow)}" height="${f1(h)}" rx="${f1(Math.min(6, h / 2))}"/></clipPath>`;
+    out += `<g transform="translate(0 ${f1(base2 * (1 - sy) - hop)}) scale(1 ${sy.toFixed(3)})"><g clip-path="url(#k${c})">`;
+    for (let i = 0; i < m; i++) out += rect(x + sw * i, base2 - h, sw + .4, h, 0, COLORS[i % COLORS.length]);
+    out += `</g>` + face(cx, base2 - h, ow, h, "happy", c * 5 + 2) + `</g>`;
+    out += `<g opacity="${f1(a)}">` + text(cx, base2 - h - 7 - hop, fmt(s.q), 13, "#333")
+      + text(cx, base2 + 18, "(" + s.pick.map((j, i) => `<tspan fill="${INKS[i % INKS.length]}" font-style="italic">${LETTERS[j]}</tspan>`).join(",") + ")", 14) + `</g>`;
+  }
+
+  svg.setAttribute("viewBox", `0 0 ${W} ${f1(height)}`);
+  svg.innerHTML = back + fly + bars + out + level;   // flying pieces pass behind the blocks
+
+  /* caption */
+  const q = `<i>q</i> = ${fmt(S.q)}`;
+  let msg;
+  if (tt < 0) msg = `Goal: couple these ${m} distributions using as little joint entropy as possible.`;
+  else if (done) {
+    const gap = D.L > 0 ? D.H - D.L : D.H;
+    msg = `Done: <i>H</i>(<i>C<sub>Z</sub></i>)&nbsp;=&nbsp;${D.H.toFixed(2)}&nbsp;bits, `
+      + (gap < 1e-9 ? "matching the lower bound. Optimal for this example."
+                    : `at most ${(Math.ceil(gap * 100) / 100).toFixed(2)} bits above the optimum.`);
+  }
+  else if (u < T_PICK) msg = `<b>Step ${k + 1}.</b> Find the largest mass in each marginal.`;
+  else if (!isCut) msg = `<b>Step ${k + 1}.</b> Take the smallest of them: ${q}.`;
+  else if (join < 0) msg = `<b>Step ${k + 1}.</b> Cut ${q} from each one.`;
+  else msg = `<b>Step ${k + 1}.</b> The pieces form one mass of the coupling.`;
+  if (msg !== lastCap) cap.innerHTML = lastCap = msg;
+}
+
+/* ---------- controls ---------- */
+const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
+const chips = DATA.map((d, i) => {
+  const b = document.createElement("button");
+  b.textContent = d.name; b.onclick = () => { load(i); setPlaying(!still); };
+  if (DATA.length > 1) $("bar").append(b);
+  return b;
+});
+function load(i) {
+  ex = i; now = 0; stopAt = null;
+  chips.forEach((b, j) => b.setAttribute("aria-pressed", j === i));
+  draw();
+}
+function setPlaying(p) { playing = p; $("play").textContent = p && stopAt === null ? "Pause" : "Play"; }
+$("play").onclick = () => {
+  const p = !(playing && stopAt === null); stopAt = null;
+  if (p && now >= DATA[ex].total - T_END) now = 0;
+  setPlaying(p); draw();
+};
+/* "Next step" runs to the end of the current phase and stops there. */
+$("step").onclick = () => {
+  const D = DATA[ex], marks = [T_INTRO];
+  D.steps.forEach((_, k) => { let t = T_INTRO + k * T_STEP;
+    for (const d of [T_PICK, T_MIN, T_CUT + T_JOIN]) marks.push(t += d); });
+  const from = stopAt === null ? now : stopAt;
+  let next = marks.find(t => t - .02 > from + .01);
+  if (next === undefined) { load(ex); next = T_INTRO; }
+  stopAt = next - .02;
+  if (next === marks[marks.length - 1]) stopAt = next + .01;
+  if (still) { now = stopAt; stopAt = null; setPlaying(false); draw(); } else setPlaying(true);
+};
+
+let last = 0;
+function tick(ts) {
+  const dt = Math.min(.05, (ts - last) / 1000) * SPEED; last = ts;
+  if (playing && visible) {
+    now += dt;
+    if (stopAt !== null && now >= stopAt) { now = stopAt; stopAt = null; setPlaying(false); }
+    if (now >= DATA[ex].total) load((ex + 1) % DATA.length);
+    draw();
+  }
+  requestAnimationFrame(tick);
+}
+new IntersectionObserver(e => { visible = e[e.length - 1].isIntersecting; }).observe(svg);
+new ResizeObserver(() => { const w = svg.clientWidth; if (w && w !== W) { W = Math.max(300, w); draw(); } }).observe($("app"));
+
+W = Math.max(300, svg.clientWidth || 640);
+load(0); setPlaying(!still);
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>
